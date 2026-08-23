@@ -460,6 +460,16 @@
 
   var LOGIC_SCRIPT_SOURCE = (document.currentScript && document.currentScript.textContent) || "";
 
+  // ===================================================================
+  // 온라인 명예의 전당 설정 (jsonbin.io) — 이 파일을 claude.ai가 아닌
+  // 다른 도메인에 올려서 쓸 때는, 아래 두 값을 채워야 "다른 기기에서도
+  // 보이는" 진짜 온라인 순위표가 동작합니다. 비워두면 이 브라우저에만
+  // 저장되는 로컬 모드로 자동 전환돼요.
+  // 값 발급 방법: 보내드린 jsonbin-setup.html 파일을 열어 안내를 따르세요.
+  var JSONBIN_ID = "6a8ae669da38895dfe06c1ac";
+  var JSONBIN_KEY = "$2a$10$CGlufqwCMT.eIjJNnm1/OuttOTtfBGloHFX5zm5pMy0U.wPL/UeDW";
+  // ===================================================================
+
   // ---------- static body template (single source of truth) ----------
   function renderBodyHtml() {
     return '<div class="page">' +
@@ -635,6 +645,32 @@
   var DIFFICULTY_SCORE_MULTIPLIER = { 3: 0.7, 2: 1.0, 1: 1.5 };
   var LIFE_LOST_PENALTY = 30;
   var BOARD_MAX = 20;
+
+  // ---------- jsonbin.io (online board for self-hosted deployments) ----------
+  var JSONBIN_BASE = "https://api.jsonbin.io/v3/b/";
+
+  function jsonbinConfigured() {
+    return !!(JSONBIN_ID && JSONBIN_KEY);
+  }
+
+  async function jsonbinRead() {
+    var res = await fetch(JSONBIN_BASE + JSONBIN_ID + "/latest", {
+      headers: { "X-Master-Key": JSONBIN_KEY }
+    });
+    if (!res.ok) throw new Error("jsonbin read failed: " + res.status);
+    var json = await res.json();
+    return (json && json.record && typeof json.record === "object") ? json.record : {};
+  }
+
+  async function jsonbinWrite(data) {
+    var res = await fetch(JSONBIN_BASE + JSONBIN_ID, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "X-Master-Key": JSONBIN_KEY },
+      body: JSON.stringify(data)
+    });
+    if (!res.ok) throw new Error("jsonbin write failed: " + res.status);
+    return true;
+  }
 
   function diffLabel(lv) {
     if (lv === 3) return "쉬움";
@@ -1134,15 +1170,31 @@
   }
 
   function updateBoardModeNote() {
-    boardModeNote.textContent = boardMode === "shared"
-      ? "다른 참가자와 함께 보는 공유 순위표예요. 등록하려면 이 아티팩트의 편집 권한이 필요할 수 있어요."
-      : "이 브라우저에만 저장되는 로컬 기록이에요.";
+    var msg;
+    if (boardMode === "shared") {
+      msg = "다른 참가자와 함께 보는 공유 순위표예요. 등록하려면 이 아티팩트의 편집 권한이 필요할 수 있어요.";
+    } else if (boardMode === "jsonbin") {
+      msg = "온라인 순위표예요 — 같은 코드를 쓰면 어느 기기에서든 함께 볼 수 있어요.";
+    } else {
+      msg = "이 브라우저에만 저장되는 로컬 기록이에요.";
+    }
+    boardModeNote.textContent = msg;
   }
 
-  function refreshBoardView(codeRaw) {
+  async function refreshBoardView(codeRaw) {
     var code = sanitizeCode(codeRaw);
     var key = code || "ALL";
     boardTitle.textContent = code ? ("코드 \"" + code + "\" 순위") : "명예의 전당";
+
+    if (boardMode === "jsonbin") {
+      boardTbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--ink-soft);padding:16px 0;">불러오는 중...</td></tr>';
+      try {
+        boardData = await jsonbinRead();
+      } catch (e) {
+        boardModeNote.textContent = "온라인 순위표를 불러오지 못했어요. 인터넷 연결을 확인해주세요.";
+      }
+    }
+
     boardTbody.innerHTML = boardTbodyHtml(boardData[key] || []);
     updateBoardModeNote();
   }
@@ -1258,6 +1310,23 @@
         btnSubmitScore.disabled = false;
         btnSubmitScore.textContent = "등록하기";
       }
+    } else if (boardMode === "jsonbin") {
+      try {
+        var latest = await jsonbinRead(); // 등록 직전에 최신 데이터를 다시 읽어와 충돌 가능성을 줄여요
+        if (!latest[room]) latest[room] = [];
+        latest[room].push(entry);
+        latest[room].sort(function (a, b) { return b.score - a.score; });
+        latest[room] = latest[room].slice(0, BOARD_MAX);
+        await jsonbinWrite(latest);
+        boardData = latest;
+        registerNote.textContent = "온라인 명예의 전당에 등록됐어요!";
+        showToast("온라인 순위표에 등록됐어요!");
+        openBoard(code);
+      } catch (err) {
+        registerNote.textContent = "등록에 실패했어요. 인터넷 연결을 확인하고 잠시 후 다시 시도해주세요.";
+      }
+      btnSubmitScore.disabled = false;
+      btnSubmitScore.textContent = "등록하기";
     } else {
       if (!boardData[room]) boardData[room] = [];
       boardData[room].push(entry);
@@ -1356,6 +1425,10 @@
 
     if (artifactCap) {
       boardMode = "shared";
+    } else if (jsonbinConfigured()) {
+      // 온라인 순위표(jsonbin.io)가 설정돼 있으면, claude.ai 밖 어떤 도메인에서 열어도
+      // 이 모드로 동작해요. 실제 데이터는 명예의 전당을 열 때 refreshBoardView()가 불러옵니다.
+      boardMode = "jsonbin";
     } else {
       boardMode = "local";
       try {
